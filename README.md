@@ -115,3 +115,39 @@ Then open `http://localhost:8000`.
 ```bash
 cd backend && .venv/bin/pytest -v
 ```
+
+---
+
+## Cloudflare Workers Deployment & GitHub Auto-Deploy
+
+In addition to the local Python/FastAPI backend in `backend/`, PolyPulse ships with a full-stack **Cloudflare Workers** runtime (`wrangler.jsonc` + `worker/`) compatible with both the **Workers Free** and **Workers Paid** plans:
+
+- **Static Assets:** Serves the compiled React dashboard (`frontend/dist`) directly from Cloudflare's edge CDN with SPA fallback.
+- **SQLite-Backed Durable Object (`PolyPulseEngine`):** Persists `settings`, `anomalies`, `posts`, `correlations`, `alert_history`, and cached market/baseline state in embedded Durable Object SQLite.
+- **WebSocket Hibernation (`/ws`):** Keeps real-time dashboards connected with auto-ping/pong responses and zero idle compute burn.
+- **Background Polling:** Durable Object Alarms + a 1-minute Cron Trigger (`* * * * *`) poll Polymarket Gamma + batched Data API v2 trades (11 subrequests total per scan) and any configured Truth Social feed URL.
+
+### Recommended: Automatic Deploy via Cloudflare Workers Builds (Zero API Tokens)
+1. Open the [Cloudflare Dashboard](https://dash.cloudflare.com) → **Workers & Pages** → **Create** → **Import a repository**.
+2. Connect GitHub and select `jordanjnt57/polypulse`.
+3. Keep Worker name `polypulse`, set **Build command** to `npm run build`, and keep **Deploy command** as `npx wrangler deploy`.
+4. Tap **Save and Deploy**. Cloudflare builds the frontend + Worker + SQLite Durable Object and redeploys automatically on every push to `main`.
+
+### Local Worker Preview
+```bash
+npm install && npm run build && npx wrangler dev
+```
+
+### Manual Deploy
+```bash
+npm install && npm run build && npx wrangler deploy
+```
+
+### Alternative: GitHub Actions Auto-Deploy
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) builds `frontend/` and type-checks `worker/` on every push to `main`. It also deploys via `cloudflare/wrangler-action@v4` automatically if you add these two secrets in **GitHub → Settings → Secrets and variables → Actions** (otherwise the deploy step is skipped cleanly so CI stays green):
+
+| Secret | Description |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token created with the **Edit Cloudflare Workers** template |
+| `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare Account ID |
+

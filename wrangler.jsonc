@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "polypulse",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "build": {
+    "command": "test -f frontend/dist/index.html || (npm --prefix frontend ci && npm --prefix frontend run build)"
+  },
+  "assets": {
+    "directory": "./frontend/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/ws"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "POLYPULSE_ENGINE",
+        "class_name": "PolyPulseEngine"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PolyPulseEngine"]
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+}
