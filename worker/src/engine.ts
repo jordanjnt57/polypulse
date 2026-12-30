@@ -16,11 +16,16 @@ import {
   parseGammaMarket,
   round2,
   round4,
+  runMarketBacktest,
   validateSettingsUpdate,
 } from './logic';
 import type {
   AnomalyResponse,
   AnomalySide,
+  BacktestHit,
+  BacktestRequest,
+  BacktestResponse,
+  BacktestTopWindow,
   ConfidenceLevel,
   CorrelatedAnomalyRef,
   Env,
@@ -640,8 +645,8 @@ export class PolyPulseEngine extends DurableObject<Env> {
     }
   }
 
-  private async fetchTradesBatch(conditionIds: string[]): Promise<TradeRecord[]> {
-    const url = `${DATA_API_TRADES_URL}?condition=${encodeURIComponent(conditionIds.join(','))}&limit=200&taker_only=true`;
+  private async fetchMarketTrades(conditionId: string, limit = 100): Promise<TradeRecord[]> {
+    const url = `${DATA_API_TRADES_URL}?condition=${encodeURIComponent(conditionId)}&limit=${limit}&taker_only=true`;
     for (let attempt = 0; attempt < 2; attempt++) {
       const resp = await fetch(url, {
         headers: { 'User-Agent': 'PolyPulse/1.0' },
@@ -659,6 +664,30 @@ export class PolyPulseEngine extends DurableObject<Env> {
       return Array.isArray(body?.data) ? (body.data as TradeRecord[]) : [];
     }
     return [];
+  }
+
+  private async fetchActiveMarketsFromGamma(limit: number, nowSec: number): Promise<MarketRecord[]> {
+    const gammaUrl = `${GAMMA_MARKETS_URL}?closed=false&active=true&order=volume24hr&ascending=false&limit=${limit}`;
+    const gammaResp = await fetch(gammaUrl, {
+      headers: { 'User-Agent': 'PolyPulse/1.0' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!gammaResp.ok) {
+      throw new Error(`Gamma API HTTP ${gammaResp.status}`);
+    }
+    const rawMarkets = await gammaResp.json();
+    if (!Array.isArray(rawMarkets)) {
+      throw new Error('Unexpected Gamma API payload');
+    }
+
+    const markets: MarketRecord[] = [];
+    for (const item of rawMarkets) {
+      if (item && typeof item === 'object') {
+        const parsed = parseGammaMarket(item as Record<string, unknown>, nowSec);
+        if (parsed) markets.push(parsed);
+      }
+    }
+    return markets;
   }
 
   private async recordAnomaly(
@@ -729,51 +758,22 @@ export class PolyPulseEngine extends DurableObject<Env> {
       const settings = this.getSettings();
       const now = this.nowSec;
 
-      // 1 subrequest: Gamma API top 50 active markets
-      const gammaUrl = `${GAMMA_MARKETS_URL}?closed=false&active=true&order=volume24hr&ascending=false&limit=${TRACKED_MARKETS_LIMIT}`;
-      const gammaResp = await fetch(gammaUrl, {
-        headers: { 'User-Agent': 'PolyPulse/1.0' },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!gammaResp.ok) {
-        throw new Error(`Gamma API HTTP ${gammaResp.status}`);
-      }
-      const rawMarkets = await gammaResp.json();
-      if (!Array.isArray(rawMarkets)) {
-        throw new Error('Unexpected Gamma API payload');
-      }
+      // 1 subrequest: Gamma API top 40 active markets
+      const markets = await this.fetchActiveMarketsFromGamma(TRACKED_MARKETS_LIMIT, now);
 
-      const markets: MarketRecord[] = [];
-      for (const item of rawMarkets) {
-        if (item && typeof item === 'object') {
-          const parsed = parseGammaMarket(item as Record<string, unknown>, now);
-          if (parsed) markets.push(parsed);
-        }
-      }
-
-      // 10 batched subrequests (5 conditions each) executed in 2 waves of 5 concurrent fetches
-      const batches: string[][] = [];
-      for (let i = 0; i < markets.length; i += 5) {
-        batches.push(markets.slice(i, i + 5).map((m) => m.condition_id));
-      }
-
+      // 40 individual Data API v2 calls in waves of 5 (41 total subrequests, zero cross-market starvation)
       const tradesByCid = new Map<string, TradeRecord[]>();
-      let batchErrors = 0;
+      let tradeErrors = 0;
 
-      for (let w = 0; w < batches.length; w += 5) {
-        const wave = batches.slice(w, w + 5);
-        const results = await Promise.allSettled(wave.map((cids) => this.fetchTradesBatch(cids)));
-        for (const res of results) {
+      for (let w = 0; w < markets.length; w += 5) {
+        const wave = markets.slice(w, w + 5);
+        const results = await Promise.allSettled(wave.map((m) => this.fetchMarketTrades(m.condition_id, 100)));
+        for (let i = 0; i < results.length; i++) {
+          const res = results[i];
           if (res.status === 'fulfilled') {
-            for (const trade of res.value) {
-              const cid = String(trade.condition_id ?? '');
-              if (!cid) continue;
-              const arr = tradesByCid.get(cid) ?? [];
-              arr.push(trade);
-              tradesByCid.set(cid, arr);
-            }
+            tradesByCid.set(wave[i].condition_id, res.value);
           } else {
-            batchErrors += 1;
+            tradeErrors += 1;
           }
         }
       }
@@ -802,8 +802,8 @@ export class PolyPulseEngine extends DurableObject<Env> {
       this.telemetry.last_poll_at = this.nowSec;
       this.telemetry.last_poll_duration_ms = Date.now() - started;
       this.telemetry.polymarket_error =
-        batches.length > 0 && batchErrors === batches.length
-          ? `All ${batchErrors} Data API v2 batch requests failed`
+        markets.length > 0 && tradeErrors === markets.length
+          ? `All ${tradeErrors} Data API v2 trade requests failed`
           : null;
       this.saveTelemetry();
     } catch (err) {
@@ -813,6 +813,89 @@ export class PolyPulseEngine extends DurableObject<Env> {
     } finally {
       this.isScanning = false;
     }
+  }
+
+  private async runBacktest(body: BacktestRequest): Promise<{ ok: true; data: BacktestResponse } | { ok: false; status: number; error: string }> {
+    const started = Date.now();
+    const now = this.nowSec;
+    const lookbackHours = body.lookback_hours !== undefined ? Number(body.lookback_hours) : 24;
+    const marketsLimit = body.markets_limit !== undefined ? Number(body.markets_limit) : 15;
+
+    if (!Number.isFinite(lookbackHours) || lookbackHours < 1 || lookbackHours > 72) {
+      return { ok: false, status: 422, error: 'lookback_hours must be between 1 and 72' };
+    }
+    if (!Number.isFinite(marketsLimit) || marketsLimit < 5 || marketsLimit > 25) {
+      return { ok: false, status: 422, error: 'markets_limit must be between 5 and 25' };
+    }
+
+    const merged = validateSettingsUpdate(this.getSettings(), {
+      min_usd_spike: body.min_usd_spike,
+      volume_multiplier: body.volume_multiplier,
+      imbalance_threshold: body.imbalance_threshold,
+      ttl_seconds: body.ttl_seconds,
+    });
+    if (!merged.ok) {
+      return { ok: false, status: 422, error: merged.error };
+    }
+    const testSettings = merged.settings;
+    const limitInt = Math.round(marketsLimit);
+    const lookbackInt = Math.round(lookbackHours);
+
+    const markets = await this.fetchActiveMarketsFromGamma(limitInt, now);
+
+    const allHits: BacktestHit[] = [];
+    const allWindows: BacktestTopWindow[] = [];
+    let tradesAnalyzed = 0;
+
+    for (let w = 0; w < markets.length; w += 5) {
+      const wave = markets.slice(w, w + 5);
+      const results = await Promise.allSettled(wave.map((m) => this.fetchMarketTrades(m.condition_id, 300)));
+      for (let i = 0; i < results.length; i++) {
+        const res = results[i];
+        if (res.status !== 'fulfilled') continue;
+        const replay = runMarketBacktest(wave[i], res.value, now, lookbackInt, testSettings);
+        tradesAnalyzed += replay.uniqueTrades;
+        allHits.push(...replay.hits);
+        allWindows.push(...replay.windows);
+      }
+    }
+
+    allHits.sort((a, b) => b.bucket_ts - a.bucket_ts || b.total_vol - a.total_vol);
+    allWindows.sort((a, b) => b.total_vol - a.total_vol);
+
+    const yesHits = allHits.filter((h) => h.side === 'YES').length;
+    const noHits = allHits.filter((h) => h.side === 'NO').length;
+    const uniqueMarketsHit = new Set(allHits.map((h) => h.condition_id)).size;
+    const largestHitUsd = allHits.reduce((max, h) => Math.max(max, h.total_vol), 0);
+    const avgHitUsd =
+      allHits.length > 0 ? round2(allHits.reduce((sum, h) => sum + h.total_vol, 0) / allHits.length) : 0;
+
+    return {
+      ok: true,
+      data: {
+        lookback_hours: lookbackInt,
+        markets_scanned: markets.length,
+        trades_analyzed: tradesAnalyzed,
+        duration_ms: Date.now() - started,
+        thresholds: {
+          min_usd_spike: testSettings.min_usd_spike,
+          volume_multiplier: testSettings.volume_multiplier,
+          imbalance_threshold: testSettings.imbalance_threshold,
+          ttl_seconds: testSettings.ttl_seconds,
+        },
+        summary: {
+          total_hits: allHits.length,
+          yes_hits: yesHits,
+          no_hits: noHits,
+          unique_markets_hit: uniqueMarketsHit,
+          largest_hit_usd: round2(largestHitUsd),
+          avg_hit_usd: avgHitUsd,
+        },
+        hits: allHits,
+        top_windows: allWindows.slice(0, 6),
+        generated_at: this.nowSec,
+      },
+    };
   }
 
   private processSocialPost(post: SocialPostInput, isSimulated: boolean): PostResponse | null {
@@ -1119,7 +1202,10 @@ export class PolyPulseEngine extends DurableObject<Env> {
     }
 
     if (path === '/_internal/tick' && method === 'POST') {
-      await this.ensureAlarmScheduled(100);
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing === null || existing < Date.now() - 60_000 || this.telemetry.last_poll_at === null) {
+        await this.ensureAlarmScheduled(100);
+      }
       return jsonResponse({ ok: true });
     }
 
@@ -1198,6 +1284,24 @@ export class PolyPulseEngine extends DurableObject<Env> {
       }
       const result = await sendTestWebhook(merged.settings);
       return jsonResponse(result);
+    }
+
+    if (path === '/api/backtest' && method === 'POST') {
+      let body: BacktestRequest = {};
+      try {
+        body = (await request.json()) as BacktestRequest;
+      } catch {
+        body = {};
+      }
+      try {
+        const res = await this.runBacktest(body);
+        if (!res.ok) {
+          return jsonResponse({ detail: res.error }, res.status);
+        }
+        return jsonResponse(res.data);
+      } catch (err) {
+        return jsonResponse({ detail: err instanceof Error ? err.message : 'Backtest failed' }, 502);
+      }
     }
 
     if (path === '/api/simulate/anomaly' && method === 'POST') {

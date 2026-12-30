@@ -211,3 +211,49 @@ def test_api_rest_and_websocket_correlation_flow(tmp_path: Path) -> None:
         r_wh = client.post("/api/settings/test-webhook", json={"webhook_url": ""})
         assert r_wh.status_code == 200
         assert r_wh.json()["status"] == "skipped"
+
+
+def test_replay_market_backtest_dedup_and_top_windows() -> None:
+    from services.polymarket import replay_market_backtest
+
+    now = 1_800_000_000.0
+    settings = SettingsModel(
+        min_usd_spike=10000,
+        volume_multiplier=4.0,
+        imbalance_threshold=0.75,
+        ttl_seconds=3600,
+    )
+    market = {
+        "condition_id": "0xdeadbeef12345678",
+        "question": "Will the US cut tariffs in 2027?",
+        "slug": "us-tariffs-2027",
+        "event_slug": "us-tariffs-2027",
+    }
+    # 3 baseline buckets of $1,500 YES, then two huge spikes 15m apart (deduped by 1h TTL),
+    # then another spike 2h later (NOT deduped)
+    trades = [
+        {"transaction_hash": "b1", "token_id": "y", "timestamp": now - 10800, "size": 3000, "price": 0.5, "outcome": "Yes", "outcome_index": 0, "side": "BUY"},
+        {"transaction_hash": "b2", "token_id": "y", "timestamp": now - 10500, "size": 3000, "price": 0.5, "outcome": "Yes", "outcome_index": 0, "side": "BUY"},
+        {"transaction_hash": "b3", "token_id": "y", "timestamp": now - 10200, "size": 3000, "price": 0.5, "outcome": "Yes", "outcome_index": 0, "side": "BUY"},
+        # Spike 1 (~2.5h ago): $20,000 YES
+        {"transaction_hash": "s1", "token_id": "y", "timestamp": now - 9000, "size": 40000, "price": 0.5, "outcome": "Yes", "outcome_index": 0, "side": "BUY"},
+        # Spike 2 (15m after spike 1 -> deduped by TTL=3600): $15,000 NO
+        {"transaction_hash": "s2", "token_id": "n", "timestamp": now - 8100, "size": 30000, "price": 0.5, "outcome": "No", "outcome_index": 1, "side": "BUY"},
+        # Spike 3 (2h after spike 1 -> allowed): $35,000 NO
+        {"transaction_hash": "s3", "token_id": "n", "timestamp": now - 1800, "size": 70000, "price": 0.5, "outcome": "No", "outcome_index": 1, "side": "BUY"},
+    ]
+    hits, windows, unique_trades = replay_market_backtest(
+        market=market,
+        trades=trades,
+        now=now,
+        lookback_hours=6,
+        settings=settings,
+    )
+    assert unique_trades == 6
+    assert len(hits) == 2
+    assert hits[0]["side"] == "YES"
+    assert hits[1]["side"] == "NO"
+    assert pytest.approx(hits[1]["total_vol"], rel=1e-3) == 35000.0
+    assert len(windows) >= 3
+    assert any(w["triggered"] for w in windows)
+

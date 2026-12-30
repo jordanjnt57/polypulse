@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import httpx
 
-from config import DATA_API_TRADES_URL, GAMMA_MARKETS_URL, TRACKED_MARKETS_LIMIT
+from config import DATA_API_TRADES_URL, GAMMA_MARKETS_URL, POLYMARKET_EVENT_BASE_URL, TRACKED_MARKETS_LIMIT
 from database import Database
 from models import SettingsModel
 from services.alerts import AlertService
@@ -556,3 +556,210 @@ class PolymarketScanner:
             is_simulated=True,
             override_side=chosen_side,
         )
+
+    async def run_backtest(
+        self,
+        lookback_hours: int = 24,
+        markets_limit: int = 15,
+        min_usd_spike: float | None = None,
+        volume_multiplier: float | None = None,
+        imbalance_threshold: float | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        now = time.time()
+        current = (await self.db.get_settings()).model_dump()
+        if min_usd_spike is not None:
+            current["min_usd_spike"] = min_usd_spike
+        if volume_multiplier is not None:
+            current["volume_multiplier"] = volume_multiplier
+        if imbalance_threshold is not None:
+            current["imbalance_threshold"] = imbalance_threshold
+        if ttl_seconds is not None:
+            current["ttl_seconds"] = ttl_seconds
+        test_settings = SettingsModel(**current)
+
+        markets = await self.fetch_active_markets(markets_limit)
+        trades_results = await asyncio.gather(
+            *[self.fetch_market_trades(m["condition_id"], limit=300) for m in markets],
+            return_exceptions=True,
+        )
+
+        all_hits: list[dict[str, Any]] = []
+        all_windows: list[dict[str, Any]] = []
+        trades_analyzed = 0
+
+        for market, res in zip(markets, trades_results):
+            if isinstance(res, Exception):
+                continue
+            hits, windows, unique_trades = replay_market_backtest(
+                market=market,
+                trades=res,
+                now=now,
+                lookback_hours=lookback_hours,
+                settings=test_settings,
+            )
+            trades_analyzed += unique_trades
+            all_hits.extend(hits)
+            all_windows.extend(windows)
+
+        all_hits.sort(key=lambda h: (h["bucket_ts"], h["total_vol"]), reverse=True)
+        all_windows.sort(key=lambda w: w["total_vol"], reverse=True)
+
+        yes_hits = sum(1 for h in all_hits if h["side"] == "YES")
+        no_hits = sum(1 for h in all_hits if h["side"] == "NO")
+        unique_markets_hit = len({h["condition_id"] for h in all_hits})
+        largest_hit_usd = max((h["total_vol"] for h in all_hits), default=0.0)
+        avg_hit_usd = round(sum(h["total_vol"] for h in all_hits) / len(all_hits), 2) if all_hits else 0.0
+
+        return {
+            "lookback_hours": lookback_hours,
+            "markets_scanned": len(markets),
+            "trades_analyzed": trades_analyzed,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "thresholds": {
+                "min_usd_spike": test_settings.min_usd_spike,
+                "volume_multiplier": test_settings.volume_multiplier,
+                "imbalance_threshold": test_settings.imbalance_threshold,
+                "ttl_seconds": test_settings.ttl_seconds,
+            },
+            "summary": {
+                "total_hits": len(all_hits),
+                "yes_hits": yes_hits,
+                "no_hits": no_hits,
+                "unique_markets_hit": unique_markets_hit,
+                "largest_hit_usd": round(largest_hit_usd, 2),
+                "avg_hit_usd": avg_hit_usd,
+            },
+            "hits": all_hits,
+            "top_windows": all_windows[:6],
+            "generated_at": time.time(),
+        }
+
+
+def replay_market_backtest(
+    market: dict[str, Any],
+    trades: list[dict[str, Any]],
+    now: float,
+    lookback_hours: int,
+    settings: SettingsModel,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Replays historical trades in 5m buckets against Stage 1 thresholds with TTL deduplication."""
+    start_sec = now - lookback_hours * 3600
+    prefix_start_sec = start_sec - MAX_HISTORY_BUCKETS * BUCKET_SECONDS
+
+    seen: set[tuple[Any, ...]] = set()
+    buckets: dict[int, list[float]] = {}  # b_id -> [yes_vol, no_vol, trade_count]
+
+    for t in trades:
+        try:
+            size = float(t.get("size") or 0.0)
+            price = float(t.get("price") or 0.0)
+            ts = float(t.get("timestamp") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if size <= 0 or price <= 0 or ts < prefix_start_sec or ts > now:
+            continue
+
+        key = (
+            t.get("transaction_hash", ""),
+            t.get("token_id", ""),
+            ts,
+            round(size, 6),
+            round(price, 6),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+
+        b_id = int(ts // BUCKET_SECONDS)
+        entry = buckets.setdefault(b_id, [0.0, 0.0, 0.0])
+        usd = size * price
+        if classify_trade_direction(t) == "YES":
+            entry[0] += usd
+        else:
+            entry[1] += usd
+        entry[2] += 1.0
+
+    start_bucket = int(start_sec // BUCKET_SECONDS)
+    hits: list[dict[str, Any]] = []
+    windows: list[dict[str, Any]] = []
+    last_hit_ts = float("-inf")
+    slug = market.get("event_slug") or market["slug"]
+    polymarket_url = f"{POLYMARKET_EVENT_BASE_URL}/{slug}"
+
+    for b_id in sorted(buckets.keys()):
+        if b_id < start_bucket:
+            continue
+        yes_vol, no_vol, cnt = buckets[b_id]
+        total_vol = yes_vol + no_vol
+        if total_vol <= 0:
+            continue
+
+        prior_vols = [
+            buckets[prev][0] + buckets[prev][1]
+            for prev in range(b_id - MAX_HISTORY_BUCKETS, b_id)
+            if prev in buckets and (buckets[prev][0] + buckets[prev][1]) > 0
+        ]
+        rolling_avg = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
+        is_warmed_up = len(prior_vols) >= 3 and rolling_avg > 0
+        imbalance = abs(yes_vol - no_vol) / total_vol
+        multiplier = (total_vol / rolling_avg) if rolling_avg > 0 else 0.0
+        side: Literal["YES", "NO"] = "YES" if yes_vol >= no_vol else "NO"
+
+        triggered, warmup_triggered = evaluate_stage1_trigger(
+            {
+                "total_vol": total_vol,
+                "imbalance": imbalance,
+                "rolling_avg": rolling_avg,
+                "is_warmed_up": is_warmed_up,
+            },
+            settings,
+        )
+        bucket_ts = b_id * BUCKET_SECONDS
+        recorded_hit = False
+        if triggered and (bucket_ts - last_hit_ts) >= settings.ttl_seconds:
+            recorded_hit = True
+            last_hit_ts = float(bucket_ts)
+            hits.append(
+                {
+                    "id": f"bt_{market['condition_id'][2:10]}_{b_id}",
+                    "condition_id": market["condition_id"],
+                    "question": market["question"],
+                    "slug": slug,
+                    "polymarket_url": polymarket_url,
+                    "side": side,
+                    "yes_vol": round(yes_vol, 2),
+                    "no_vol": round(no_vol, 2),
+                    "total_vol": round(total_vol, 2),
+                    "imbalance": round(imbalance, 4),
+                    "rolling_avg": round(rolling_avg, 2),
+                    "multiplier": round(multiplier, 2),
+                    "warmup_triggered": warmup_triggered,
+                    "trade_count": int(cnt),
+                    "bucket_ts": bucket_ts,
+                }
+            )
+
+        windows.append(
+            {
+                "condition_id": market["condition_id"],
+                "question": market["question"],
+                "slug": slug,
+                "polymarket_url": polymarket_url,
+                "side": side,
+                "yes_vol": round(yes_vol, 2),
+                "no_vol": round(no_vol, 2),
+                "total_vol": round(total_vol, 2),
+                "imbalance": round(imbalance, 4),
+                "rolling_avg": round(rolling_avg, 2),
+                "multiplier": round(multiplier, 2),
+                "warmup_triggered": warmup_triggered,
+                "trade_count": int(cnt),
+                "bucket_ts": bucket_ts,
+                "triggered": recorded_hit or triggered,
+            }
+        )
+
+    return hits, windows, len(seen)
+

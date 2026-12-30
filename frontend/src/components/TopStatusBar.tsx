@@ -3,6 +3,7 @@ import {
   Activity,
   ChevronDown,
   FlaskConical,
+  History,
   MessageSquareText,
   Radar,
   Settings,
@@ -21,6 +22,7 @@ interface TopStatusBarProps {
   nowSec: number;
   audioEnabled: boolean;
   onToggleAudio: () => void;
+  onOpenBacktest: () => void;
   onOpenSettings: () => void;
   onSimulateAnomaly: (side: AnomalySide) => Promise<void>;
   onSimulatePost: (matchActive: boolean) => Promise<void>;
@@ -32,6 +34,7 @@ export function TopStatusBar({
   nowSec,
   audioEnabled,
   onToggleAudio,
+  onOpenBacktest,
   onOpenSettings,
   onSimulateAnomaly,
   onSimulatePost,
@@ -252,6 +255,16 @@ export function TopStatusBar({
               </div>
             )}
           </div>
+
+          <button
+            id="open-backtest-btn"
+            type="button"
+            onClick={onOpenBacktest}
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/15"
+          >
+            <History className="h-3.5 w-3.5" />
+            <span>Backtest</span>
+          </button>
 
           <button
             id="open-settings-btn"

@@ -15,6 +15,8 @@ from config import DATABASE_PATH, FRONTEND_DIST_DIR
 from database import Database
 from models import (
     AnomalyResponse,
+    BacktestRequest,
+    BacktestResponse,
     MarketResponse,
     PostResponse,
     SettingsModel,
@@ -139,6 +141,21 @@ def create_app(db_path: Path | str = DATABASE_PATH, start_workers: bool = True) 
                     merged[k] = v
         test_settings = SettingsModel(**merged)
         return await state.alert_service.send_test_webhook(test_settings)
+
+    @app.post("/api/backtest", response_model=BacktestResponse)
+    async def run_backtest(payload: BacktestRequest | None = None) -> dict[str, Any]:
+        req = payload or BacktestRequest()
+        try:
+            return await state.scanner.run_backtest(
+                lookback_hours=req.lookback_hours,
+                markets_limit=req.markets_limit,
+                min_usd_spike=req.min_usd_spike,
+                volume_multiplier=req.volume_multiplier,
+                imbalance_threshold=req.imbalance_threshold,
+                ttl_seconds=req.ttl_seconds,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/simulate/anomaly", response_model=AnomalyResponse)
     async def simulate_anomaly(payload: SimulateAnomalyRequest | None = None) -> dict[str, Any]:

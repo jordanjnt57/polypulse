@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { api, getWebSocketUrl } from './api';
 import { AnomalyPanel } from './components/AnomalyPanel';
+import { BacktestModal } from './components/BacktestModal';
 import { KpiRow } from './components/KpiRow';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { ToastContainer } from './components/ToastContainer';
@@ -26,6 +27,7 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [backtestOpen, setBacktestOpen] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
@@ -253,6 +255,7 @@ export default function App() {
         nowSec={nowSec}
         audioEnabled={audioEnabled}
         onToggleAudio={handleToggleAudio}
+        onOpenBacktest={() => setBacktestOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onSimulateAnomaly={handleSimulateAnomaly}
         onSimulatePost={handleSimulatePost}
@@ -286,6 +289,13 @@ export default function App() {
           />
         </div>
       </main>
+
+      <BacktestModal
+        open={backtestOpen}
+        settings={settings}
+        onClose={() => setBacktestOpen(false)}
+        onApplySettings={handleSettingsSaved}
+      />
 
       <SettingsDrawer
         open={settingsOpen}

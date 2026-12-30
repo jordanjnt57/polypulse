@@ -201,3 +201,70 @@ class WebhookTestResult(BaseModel):
     status: str
     detail: str
     channels: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class BacktestRequest(BaseModel):
+    lookback_hours: int = Field(default=24, ge=1, le=72)
+    markets_limit: int = Field(default=15, ge=5, le=25)
+    min_usd_spike: float | None = Field(default=None, ge=100.0)
+    volume_multiplier: float | None = Field(default=None, ge=1.0, le=100.0)
+    imbalance_threshold: float | None = Field(default=None, ge=0.5, le=1.0)
+    ttl_seconds: int | None = Field(default=None, ge=60, le=86400)
+
+
+class BacktestHit(BaseModel):
+    id: str
+    condition_id: str
+    question: str
+    slug: str
+    polymarket_url: str
+    side: Literal["YES", "NO"]
+    yes_vol: float
+    no_vol: float
+    total_vol: float
+    imbalance: float
+    rolling_avg: float
+    multiplier: float
+    warmup_triggered: bool
+    trade_count: int
+    bucket_ts: int
+
+
+class BacktestTopWindow(BaseModel):
+    condition_id: str
+    question: str
+    slug: str
+    polymarket_url: str
+    side: Literal["YES", "NO"]
+    yes_vol: float
+    no_vol: float
+    total_vol: float
+    imbalance: float
+    rolling_avg: float
+    multiplier: float
+    warmup_triggered: bool
+    trade_count: int
+    bucket_ts: int
+    triggered: bool
+
+
+class BacktestSummary(BaseModel):
+    total_hits: int
+    yes_hits: int
+    no_hits: int
+    unique_markets_hit: int
+    largest_hit_usd: float
+    avg_hit_usd: float
+
+
+class BacktestResponse(BaseModel):
+    lookback_hours: int
+    markets_scanned: int
+    trades_analyzed: int
+    duration_ms: int
+    thresholds: dict[str, Any]
+    summary: BacktestSummary
+    hits: list[BacktestHit]
+    top_windows: list[BacktestTopWindow]
+    generated_at: float
+

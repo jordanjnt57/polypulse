@@ -1,5 +1,7 @@
 import type {
   AnomalySide,
+  BacktestHit,
+  BacktestTopWindow,
   MarketRecord,
   Settings,
   SocialPostInput,
@@ -10,7 +12,7 @@ import type {
 export const GAMMA_MARKETS_URL = 'https://gamma-api.polymarket.com/markets';
 export const DATA_API_TRADES_URL = 'https://data-api.polymarket.com/v2/trades';
 export const POLYMARKET_EVENT_BASE_URL = 'https://polymarket.com/event';
-export const TRACKED_MARKETS_LIMIT = 50;
+export const TRACKED_MARKETS_LIMIT = 40;
 export const BUCKET_SECONDS = 300;
 export const MAX_HISTORY_BUCKETS = 24;
 
@@ -486,3 +488,137 @@ export function round2(val: number): number {
 export function round4(val: number): number {
   return Math.round(val * 10000) / 10000;
 }
+
+export function runMarketBacktest(
+  market: MarketRecord,
+  trades: TradeRecord[],
+  nowSec: number,
+  lookbackHours: number,
+  settings: Settings,
+): { hits: BacktestHit[]; windows: BacktestTopWindow[]; uniqueTrades: number } {
+  const startSec = nowSec - lookbackHours * 3600;
+  const prefixStartSec = startSec - MAX_HISTORY_BUCKETS * BUCKET_SECONDS;
+
+  const seen = new Set<string>();
+  const buckets = new Map<number, { yesVol: number; noVol: number; count: number }>();
+
+  for (const t of trades) {
+    const size = Number(t.size ?? 0);
+    const price = Number(t.price ?? 0);
+    const ts = Number(t.timestamp ?? 0);
+    if (!Number.isFinite(size) || !Number.isFinite(price) || !Number.isFinite(ts)) continue;
+    if (size <= 0 || price <= 0 || ts < prefixStartSec || ts > nowSec) continue;
+
+    const key = `${t.transaction_hash ?? ''}|${t.token_id ?? ''}|${ts}|${size.toFixed(6)}|${price.toFixed(6)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const bId = Math.floor(ts / BUCKET_SECONDS);
+    const entry = buckets.get(bId) ?? { yesVol: 0, noVol: 0, count: 0 };
+    const usd = size * price;
+    if (classifyTradeDirection(t) === 'YES') {
+      entry.yesVol += usd;
+    } else {
+      entry.noVol += usd;
+    }
+    entry.count += 1;
+    buckets.set(bId, entry);
+  }
+
+  const sortedBucketIds = Array.from(buckets.keys()).sort((a, b) => a - b);
+  const startBucket = Math.floor(startSec / BUCKET_SECONDS);
+
+  const hits: BacktestHit[] = [];
+  const windows: BacktestTopWindow[] = [];
+  let lastHitTs = -Infinity;
+
+  for (const bId of sortedBucketIds) {
+    const bucket = buckets.get(bId)!;
+    const totalVol = bucket.yesVol + bucket.noVol;
+    if (totalVol <= 0) continue;
+
+    const bucketTs = bId * BUCKET_SECONDS;
+    if (bId < startBucket) continue;
+
+    // Collect non-zero volumes from preceding 24 buckets (up to 2h prior)
+    const priorVols: number[] = [];
+    for (let prev = bId - MAX_HISTORY_BUCKETS; prev < bId; prev++) {
+      const p = buckets.get(prev);
+      if (p) {
+        const pTotal = p.yesVol + p.noVol;
+        if (pTotal > 0) priorVols.push(pTotal);
+      }
+    }
+
+    const rollingAvg =
+      priorVols.length > 0 ? priorVols.reduce((acc, v) => acc + v, 0) / priorVols.length : 0;
+    const isWarmedUp = priorVols.length >= 3 && rollingAvg > 0;
+    const imbalance = Math.abs(bucket.yesVol - bucket.noVol) / totalVol;
+    const multiplier = rollingAvg > 0 ? totalVol / rollingAvg : 0;
+    const side: AnomalySide = bucket.yesVol >= bucket.noVol ? 'YES' : 'NO';
+
+    const { triggered, warmupTriggered } = evaluateStage1Trigger(
+      {
+        yes_vol: bucket.yesVol,
+        no_vol: bucket.noVol,
+        total_vol: totalVol,
+        trade_count: bucket.count,
+        imbalance,
+        rolling_avg: rollingAvg,
+        multiplier,
+        is_warmed_up: isWarmedUp,
+        side,
+        buckets: {},
+        history_bucket_count: priorVols.length,
+      },
+      settings,
+    );
+
+    const slug = market.event_slug || market.slug;
+    const polymarketUrl = `${POLYMARKET_EVENT_BASE_URL}/${slug}`;
+
+    let recordedHit = false;
+    if (triggered && bucketTs - lastHitTs >= settings.ttl_seconds) {
+      recordedHit = true;
+      lastHitTs = bucketTs;
+      hits.push({
+        id: `bt_${market.condition_id.slice(2, 10)}_${bId}`,
+        condition_id: market.condition_id,
+        question: market.question,
+        slug,
+        polymarket_url: polymarketUrl,
+        side,
+        yes_vol: round2(bucket.yesVol),
+        no_vol: round2(bucket.noVol),
+        total_vol: round2(totalVol),
+        imbalance: round4(imbalance),
+        rolling_avg: round2(rollingAvg),
+        multiplier: round2(multiplier),
+        warmup_triggered: warmupTriggered,
+        trade_count: bucket.count,
+        bucket_ts: bucketTs,
+      });
+    }
+
+    windows.push({
+      condition_id: market.condition_id,
+      question: market.question,
+      slug,
+      polymarket_url: polymarketUrl,
+      side,
+      yes_vol: round2(bucket.yesVol),
+      no_vol: round2(bucket.noVol),
+      total_vol: round2(totalVol),
+      imbalance: round4(imbalance),
+      rolling_avg: round2(rollingAvg),
+      multiplier: round2(multiplier),
+      warmup_triggered: warmupTriggered,
+      trade_count: bucket.count,
+      bucket_ts: bucketTs,
+      triggered: recordedHit || triggered,
+    });
+  }
+
+  return { hits, windows, uniqueTrades: seen.size };
+}
+

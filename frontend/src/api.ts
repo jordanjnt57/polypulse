@@ -1,4 +1,13 @@
-import type { Anomaly, AnomalySide, ScannerStatus, Settings, SocialPost, WebhookTestResult } from './types';
+import type {
+  Anomaly,
+  AnomalySide,
+  BacktestRequest,
+  BacktestResponse,
+  ScannerStatus,
+  Settings,
+  SocialPost,
+  WebhookTestResult,
+} from './types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -38,6 +47,11 @@ export const api = {
     telegram_chat_id: string;
   }) =>
     requestJson<WebhookTestResult>('/api/settings/test-webhook', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runBacktest: (payload: BacktestRequest) =>
+    requestJson<BacktestResponse>('/api/backtest', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

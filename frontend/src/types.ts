@@ -132,3 +132,75 @@ export type WsMessage =
   | { type: 'post_received'; data: SocialPost; ts: number }
   | { type: 'settings_updated'; data: Settings; ts: number }
   | { type: 'pong'; data: { ok: boolean }; ts: number };
+
+export interface BacktestRequest {
+  lookback_hours: number;
+  markets_limit: number;
+  min_usd_spike: number;
+  volume_multiplier: number;
+  imbalance_threshold: number;
+  ttl_seconds?: number;
+}
+
+export interface BacktestHit {
+  id: string;
+  condition_id: string;
+  question: string;
+  slug: string;
+  polymarket_url: string;
+  side: AnomalySide;
+  yes_vol: number;
+  no_vol: number;
+  total_vol: number;
+  imbalance: number;
+  rolling_avg: number;
+  multiplier: number;
+  warmup_triggered: boolean;
+  trade_count: number;
+  bucket_ts: number;
+}
+
+export interface BacktestTopWindow {
+  condition_id: string;
+  question: string;
+  slug: string;
+  polymarket_url: string;
+  side: AnomalySide;
+  yes_vol: number;
+  no_vol: number;
+  total_vol: number;
+  imbalance: number;
+  rolling_avg: number;
+  multiplier: number;
+  warmup_triggered: boolean;
+  trade_count: number;
+  bucket_ts: number;
+  triggered: boolean;
+}
+
+export interface BacktestSummary {
+  total_hits: number;
+  yes_hits: number;
+  no_hits: number;
+  unique_markets_hit: number;
+  largest_hit_usd: number;
+  avg_hit_usd: number;
+}
+
+export interface BacktestResponse {
+  lookback_hours: number;
+  markets_scanned: number;
+  trades_analyzed: number;
+  duration_ms: number;
+  thresholds: {
+    min_usd_spike: number;
+    volume_multiplier: number;
+    imbalance_threshold: number;
+    ttl_seconds: number;
+  };
+  summary: BacktestSummary;
+  hits: BacktestHit[];
+  top_windows: BacktestTopWindow[];
+  generated_at: number;
+}
+
